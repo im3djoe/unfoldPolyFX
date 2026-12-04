@@ -1,0 +1,688 @@
+//--------------------------------------------------------------------------
+// ScriptName : polyUnfoldFX Lite
+// Contents   : automatic create unfold mesh animation
+// Author     : Joe Wu
+// URL        : https://www.youtube.com/@Im3dJoe
+// Since      : 2024/01/06
+// Version    : 1.00 public release
+// 
+// Install    : copy and paste script into a mel tab in maya script editor
+// use        : select one mesh and hit set to random pick facc or select multi faces hit set to pick your own selection
+//              play around with slider and hit Unfold/Update
+//--------------------------------------------------------------------------
+
+
+global proc vector getNormal(string $face){
+    string $infoStr[] = `polyInfo -faceNormals $face`;
+    string $tokens[];
+    int $numTokens = `tokenize $infoStr[0] $tokens`;
+    float $fNorm[];
+    $fNorm[0] = $tokens[2];
+    $fNorm[1] = $tokens[3];
+    $fNorm[2] = $tokens[4];
+    //get the that normal in world space
+    float $worldMatrix[16] = `xform -q -ws -matrix $face`;
+    $fNorm =  `pointMatrixMult $fNorm $worldMatrix`;
+    vector $res = <<$fNorm[0],$fNorm[1],$fNorm[2]>>;
+    return $res;
+    }
+global proc float getAngle(vector $f1, vector $f2){
+    float $res = rad_to_deg(`angle $f1 $f2`);
+    return $res;
+}
+
+global proc freezeMesh(){
+    string $currentGeo[]=`ls -sl -fl`;
+    string $rip[];
+    tokenize($currentGeo[0] , "|", $rip );
+    string $asset=$rip[`size$rip`-1];
+    string $obj_shape[]=`listRelatives -parent -f`;
+    CreateEmptyGroup;
+    rename ($asset + "_offset");
+    if (size($obj_shape)>0){
+        parent ($asset + "_offset") $obj_shape[0] ;
+    }
+    float $rot[] = `getAttr ($currentGeo[0] + ".rotate")`;    
+    float $rotPiv[] = `xform -q -ws -t ($currentGeo[0] +".rotatePivot")`;
+    move $rotPiv[0] $rotPiv[1] $rotPiv[2]  ($asset + "_offset");
+    setAttr ($asset + "_offset.rotate") $rot[0] $rot[1] $rot[2];
+    parent($currentGeo[0], ($asset + "_offset"));
+}
+
+       
+global proc jwUnfoldSelect(){
+    modelEditor -e -polymeshes false -hos false modelPanel4;
+    commandEcho -state off;
+    string $selFace = `textField  -q -tx unfoldSelection`;
+    if (`size$selFace` == 0){
+        jwUnfoldList;
+        $selFace = `textField  -q -tx unfoldSelection`;
+    }
+    
+    string $tokens[];
+    tokenize $selFace " " $tokens;
+    string $baseGeoList[];
+    clear $baseGeoList;
+    for ($t in $tokens){
+        string $topNode[];
+        tokenize $t "." $topNode;
+        $baseGeoList[`size$baseGeoList`] = $topNode[0];
+    }
+    $baseGeoList = stringArrayRemoveDuplicates($baseGeoList);
+    for ($b in $baseGeoList){
+        if (`objExists ("unfold_"+ $b+ "_Grp")` == 1){
+            delete("unfold_"+ $b+ "_Grp");
+            }
+        select $b;
+        makeIdentity -apply true -t 0 -r 0 -s 1 -n 0 -pn 1;
+        delete -ch;
+        showHidden  $b;
+        string $listMember[];
+        clear $listMember;
+        for  ($t in $tokens){
+            string $topNode[];
+            tokenize $t "." $topNode;
+            if ($topNode[0] == $b){
+             $listMember[`size$listMember`] = $t;
+            }
+        }
+        select $listMember;
+        ConvertSelectionToFaces;
+        jwUnfolder;
+        hide $b;
+    }
+    unfoldScaleRun;
+    modelEditor -e -polymeshes true -hos true modelPanel4;
+    select -cl;
+}
+
+
+global proc jwUnfoldList(){
+    int $randomFaceNumber = `intSliderGrp -q -v jwUnfoldRandomRange`;
+    string $face[] = `filterExpand -sm 34`;
+    string $poly[] = `filterExpand -sm 12`;
+    string $randfaces[];
+    clear $randfaces;
+    if (`size$poly`> 0 ){
+        for ($p in $poly){
+            int $fNums[] = `polyEvaluate -f $p`;
+            for ($i=0;$i< $randomFaceNumber;$i++){
+                int $ran = `rand($fNums[0])`;
+                $randfaces[`size$randfaces`] = ($p + ".f[" + string($ran) + "]");
+                }
+            }
+
+        }
+    if (`size$face`> 0 ){
+        $poly = `ls -hl`;
+        for ($f in $face){
+        $randfaces[`size$randfaces`] = $f;
+        }
+    }
+    string $faces = stringArrayToString($randfaces, " ");
+    textField -e -text $faces  unfoldSelection;
+    puDataRecord($poly[0]);
+    }
+
+global proc unfoldScaleRun(){
+    int $scaleRange  = `intSliderGrp -q -v jwUnFoldScale`;
+    if  ($scaleRange > 0){
+    string $selFace = `textField  -q -tx unfoldSelection`;
+    string $tokens[];
+    tokenize $selFace " " $tokens;
+    string $baseGeoList[];
+    clear $baseGeoList;
+    for ($t in $tokens){
+        string $topNode[];
+        tokenize $t "." $topNode;
+        $baseGeoList[`size$baseGeoList`] = $topNode[0];
+    }
+    $baseGeoList = stringArrayRemoveDuplicates($baseGeoList);
+    int $flipAction=`radioButtonGrp -query -select flipAction`;
+    int $frameRange  = `intSliderGrp -q -v jwFrameRange`;
+    //$b = $baseGeoList[0]
+    for ($b in $baseGeoList){
+        $unfoldGrp = "unfold_" + $b + "_Grp";
+        string $listChild[] = `listRelatives -c $unfoldGrp`;
+        //$l = $listChild[0]
+        for ($l in $listChild){
+            int $startScale;
+            int $endScale;
+            select -r $l;
+            select -hi;
+            selectKey -an objects;
+            float $findKey[]=`keyframe -at tx  -sl -q -tc`;
+            $list = `sort $findKey`;
+            int $staRange = $list[0];
+            int $endRange = $list[`size$list`-1];
+            if ($flipAction == 1){
+                $startScale = $endRange - $scaleRange;
+                $endScale = $endRange ;
+                }
+            else{
+                $startScale = $staRange;
+                $endScale = $staRange + $scaleRange;
+                }
+            select $l;
+            if ($flipAction == 1){
+                currentTime $endScale;
+                CenterPivot;
+                setKeyframe -at "scaleX" -v 1 -t $startScale $l;
+                setKeyframe -at "scaleY" -v 1 -t $startScale $l;
+                setKeyframe -at "scaleZ" -v 1 -t $startScale $l;
+                setKeyframe -at "scaleX" -v 0 -t $endScale $l;
+                setKeyframe -at "scaleY" -v 0 -t $endScale $l;
+                setKeyframe -at "scaleZ" -v 0 -t $endScale $l;
+                }
+            else{
+                currentTime $startScale;
+                CenterPivot;
+                setKeyframe -at "scaleX" -v 0 -t $startScale $l;
+                setKeyframe -at "scaleY" -v 0 -t $startScale $l;
+                setKeyframe -at "scaleZ" -v 0 -t $startScale $l;
+                setKeyframe -at "scaleX" -v 1 -t $endScale $l;
+                setKeyframe -at "scaleY" -v 1 -t $endScale $l;
+                setKeyframe -at "scaleZ" -v 1 -t $endScale $l;
+                }
+            }
+        }
+    }
+}
+
+
+global proc string[] edgeVertexOrder( string $inputEdge, string $inputFace ){
+    string $edgeVertexOrder[];
+    string $vertexOrder[];
+    string $vtxFace[] = `polyListComponentConversion -fromFace -toVertexFace $inputFace`;
+    $vtxFace = `filterExpand -sm 70 -expand true $vtxFace`;
+    for ( $vf in $vtxFace ){
+        string $vertex[] = `polyListComponentConversion -fromVertexFace -toVertex $vf`;
+        $vertexOrder[ size($vertexOrder) ] = $vertex[0];
+        }
+    for ( $v = 0; $v < size($vertexOrder); $v++ ){
+        int $nextVtx = ( $v < ( size($vertexOrder) - 1 ) ? $v + 1 : 0 );
+        string $edge[] = `polyListComponentConversion -fromVertex -toEdge -internal $vertexOrder[$v] $vertexOrder[$nextVtx]`;
+        if ( $edge[0] == $inputEdge ){
+            $edgeVertexOrder[0] = $vertexOrder[$v];
+            $edgeVertexOrder[1] = $vertexOrder[$nextVtx];
+            break;
+            }
+    }
+    if ( size( $edgeVertexOrder ) == 0 )
+        warning ( $inputEdge + " is not part of " + $inputFace );
+    return $edgeVertexOrder;
+}
+
+global proc jwCreatePreSLAimConstraintSet(){
+    spaceLocator -p 0 0 0 -n tempALoc;
+    spaceLocator -p 0 0 0 -n tempBLoc;
+    select -add tempALoc;
+    CenterPivot;
+    aimConstraint -offset 0 0 0 -weight 1 -aimVector 1 0 0 -upVector 0 1 0 -worldUpType "vector" -worldUpVector 0 1 0;
+    setAttr  "tempALoc.visibility" 0;
+    setAttr  "tempBLoc.visibility" 0;
+    }
+
+global proc jwDeletePreSLAimConstraintSet(){
+    if (`objExists "tempALoc"` == 1){
+        delete "tempALoc";
+        }
+    if (`objExists "tempBLoc"` == 1){
+        delete "tempBLoc";
+        }
+}
+
+
+global proc jwPivot2EdgeAdv(string $baseGeo, string $mainFaceA, string $shareEdgeA){//set pivot rotation to selected edge in X axis
+    string $cvOrderA[] = `edgeVertexOrder $shareEdgeA $mainFaceA`;
+    float $cvA[]=`pointPosition -w $cvOrderA[0]`;
+    float $cvB[]=`pointPosition -w $cvOrderA[1]`;
+    setAttr  "tempALoc.translate"  $cvA[0] $cvA[1] $cvA[2];
+    setAttr  "tempBLoc.translate"  $cvB[0] $cvB[1] $cvB[2];
+    parent( $baseGeo, "tempALoc");
+    makeIdentity -apply true -t 1 -r 1 -s 1 -n 0 -pn 1;
+    parent -w;
+    move ((($cvB[0]-$cvA[0])/2)+ $cvA[0]) ((($cvB[1]-$cvA[1])/2)+ $cvA[1]) ((($cvB[2]-$cvA[2])/2)+ $cvA[2])   ($baseGeo+".scalePivot") ($baseGeo+ ".rotatePivot") ;
+    }
+
+
+
+global proc jwUnfolder(){
+    int $flipSSpeed = `intSliderGrp -q -v jwFlipSSpeed`;
+    int $smoothness = `intSliderGrp -q -v jwSmoothness`;
+    int $randomSpeed = `intSliderGrp -q -v jwRandomSpeed`;
+    int $freq = `intSliderGrp -q -v jwFrequency`;
+    int $strong  = `intSliderGrp -q -v jwStrength`;
+    int $randomFold  = `intSliderGrp -q -v jwRandomUnfold`;
+    int $offsetFrameMore = `intSliderGrp -q -v jwOffsetSubtree`;
+    int $offsetsubTreeMore = `intSliderGrp -q -v jwOrganic`;
+    int $frameRange  = `intSliderGrp -q -v jwFrameRange`;
+    int $flipDirection=`radioButtonGrp -query -select flipDirection`;
+    int $flipAction=`radioButtonGrp -query -select flipAction`;
+    int $direction = $flipDirection -1;
+    int $interChange = 1;
+    SelectTool;
+    string $startMeFace[]=`ls -sl -fl`;
+    string $bala[];
+    tokenize($startMeFace[0] , ".", $bala );
+    $baseGeoSet =  $bala[0];
+    puDataRecord($baseGeoSet);
+    string $List[];
+    clear $List;
+    string $nextLevel[];
+    clear  $nextLevel;
+    string $removeFromMe[];
+    clear  $removeFromMe;
+    string $structureOrder[];
+    clear  $structureOrder;
+    string $me[];
+    clear $me;
+    int $usedface;
+    int $count = 0;
+    $nextLevel[0] = $startMeFace[0];
+    $currentSel = $startMeFace;
+    int $totalUsedFace[] =`polyEvaluate -f $baseGeoSet`;
+    int $faceCount = $totalUsedFace[0];
+    jwDeletePreSLAimConstraintSet;
+    jwCreatePreSLAimConstraintSet;
+    undoInfo -swf 0;
+    while ($usedface != $faceCount && $count++ < 5000){
+        currentTime 1;
+        //added self back
+        int $addSizeCurrentSel= `size($currentSel)`;
+        appendStringArray($removeFromMe, $currentSel, $addSizeCurrentSel);
+        $removeFromMe = stringArrayRemoveDuplicates($removeFromMe);
+        for ($a=0;$a<`size$currentSel`;$a++){
+           string $numbersB[];
+           tokenize($currentSel[$a] , "[]", $numbersB );
+
+            if ((`objExists  ($baseGeoSet + "_move_" + $numbersB[1])`) == 0 ){
+                string $shape[] = `listRelatives -p $currentSel[$a]`;
+                string $transform[] = `listRelatives -p $shape[0]`;
+                string $dupe[] = `duplicate $transform[0]`;
+                string $afterTokenize[];
+                tokenize ($currentSel[$a], ".", $afterTokenize);
+                $faceDupe[0] = ($dupe[0] + "." + $afterTokenize[1]);
+                string $fullFace[] = `ls  -fl ($dupe[0] + ".f[*]")`;
+                string $diff[] = stringArrayRemove($faceDupe,$fullFace);
+                delete $diff;
+                rename   $dupe[0] ($baseGeoSet + "_move_" + $numbersB[1]);
+            }
+        string $subGeo = ($baseGeoSet+"_move_" + $numbersB[1]);
+        //grow selection
+        string $edgeGrow[]=`polyListComponentConversion -te  $currentSel[$a]`;
+        string $faceGrow[]=`polyListComponentConversion -tf $edgeGrow`;
+        clear $List;
+        $List = `ls -fl $faceGrow`;
+        //remove self
+        $List=`stringArrayRemove $removeFromMe $List`;
+        if (`size$List`>0){
+            // random flip card
+            float $vv=(rand (0,$randomFold)/100);
+            int $randsizes = (`size$List` * $vv );
+                if ($randsizes >0){
+                    for ($x=0;$x<$randsizes;$x++){
+                    int $pickRandIndex = rand(0,`size$List`);
+                    stringArrayRemoveAtIndex($pickRandIndex, $List);}
+                }
+        }
+        int $addSizeList= `size($List)`;
+        appendStringArray($removeFromMe, $List, $addSizeList);
+        $removeFromMe = stringArrayRemoveDuplicates($removeFromMe);
+        if (`size$List`>0){
+           for ($b=0;$b<`size$List`;$b++){
+                string $numbers[];
+                tokenize($List[$b] , "[]", $numbers );
+               //find face angle
+                vector $mainVec = getNormal($List[$b]);
+                vector $currVec = getNormal($currentSel[$a]);
+                $currAngle = getAngle($mainVec,$currVec);
+                //select share edge
+                string $polyInfoA[] =`polyInfo -fe $List[$b]`;
+                string $arrayAA[] = stringToStringArray($polyInfoA[0], " ");
+                stringArrayRemoveAtIndex(0, $arrayAA);
+                stringArrayRemoveAtIndex(0, $arrayAA);
+                string $polyInfoB[] =`polyInfo -fe  $currentSel[$a]`;
+                string $arrayBB[] = stringToStringArray($polyInfoB[0], " ");
+                stringArrayRemoveAtIndex(0, $arrayBB);
+                stringArrayRemoveAtIndex(0, $arrayBB);
+                string $diff[] = stringArrayRemove($arrayBB, $arrayAA);
+                string $same[] = stringArrayRemove($diff, $arrayAA);
+                if (`size$same` > 0){
+                    jwPivot2EdgeAdv $baseGeoSet $currentSel[$a] ($baseGeoSet + ".e[" + $same[0]+ "]");
+                    string $shape[] = `listRelatives -p $List[$b]`;
+                    string $transform[] = `listRelatives -p $shape[0]`;
+                    string $dupe[] = `duplicate $transform[0]`;
+                    string $afterTokenize[];
+                    tokenize ($List[$b], ".", $afterTokenize);
+                    $faceDupe[0] = ($dupe[0] + "." + $afterTokenize[1]);
+                    string $dupFall[] = `ls -fl ($dupe[0] + ".f[*]") `;
+                    string $diff[] = stringArrayRemove($faceDupe,$dupFall);
+                    delete $diff;
+                    rename $dupe[0] ($baseGeoSet+"_move_" + $numbers[1]);
+                    $structureOrder[size($structureOrder)] = ($baseGeoSet+"_move_" + $numbers[1]);
+                    $structureOrder = stringArrayRemoveDuplicates($structureOrder);
+                    int $newRand = rand(0, ($randomSpeed));
+                    int $startFrame = (($flipSSpeed*$count)+$newRand);
+                    int $endFrame =  ($flipSSpeed+($flipSSpeed*$count) + $newRand + ($smoothness*10) );
+                    currentTime 1000000 ;//change timeline avoid parent when scale is 0, it cuase scale error to the child object
+                    parent ($baseGeoSet+"_move_" + $numbers[1]) $subGeo;
+                    select ($baseGeoSet+"_move_" + $numbers[1]);
+                    freezeMesh;
+                    setKeyframe -at "scaleX" -at "scaleY" -at "scaleZ" -v 0 -t ($startFrame) ($baseGeoSet+"_move_" + $numbers[1] + "_offset");
+                    setKeyframe -at "scaleX" -at "scaleY" -at "scaleZ" -v 1 -t ($startFrame+1) ($baseGeoSet+"_move_" + $numbers[1] + "_offset");
+                    int $value;
+                        if ($direction == 0){
+                            $value = ($currAngle-180);
+                            setKeyframe -at "rotateX" -v ($currAngle-180) -t $startFrame ($baseGeoSet+"_move_" + $numbers[1]);
+                            }
+                        else if ($direction == 1){
+                            $value = (180-$currAngle);
+                            setKeyframe -at "rotateX" -v (180-$currAngle) -t $startFrame ($baseGeoSet+"_move_" + $numbers[1]);
+                            }
+                    else if ($direction == 2){
+                            if ($interChange == 1){
+                                setKeyframe -at "rotateX" -v (180-$currAngle) -t $startFrame ($baseGeoSet+"_move_" + $numbers[1]);
+                                $value = (180-$currAngle);
+                                $interChange = -1;
+                                }
+                            else{
+                                setKeyframe -at "rotateX" -v ($currAngle-180) -t $startFrame ($baseGeoSet+"_move_" + $numbers[1]);
+                                $value = ($currAngle-180);
+                                $interChange = 1;
+                                }
+                            }
+                    else if ($direction == 3){
+                        int $randV = rand(1000);
+                        int $checkCW = $randV % 2;
+                        if ($checkCW == 0){
+                        setKeyframe -at "rotateX" -v (180-$currAngle) -t $startFrame ($baseGeoSet+"_move_" + $numbers[1]);
+                        $value = (180-$currAngle);
+                            }
+                        else{
+                            setKeyframe -at "rotateX" -v ($currAngle-180) -t $startFrame ($baseGeoSet+"_move_" + $numbers[1]);
+                            $value = ($currAngle-180);
+                            }
+                        }
+                        setKeyframe -at "rotateX" -v 0 -t $endFrame ($baseGeoSet+"_move_" + $numbers[1]);
+                        setKeyframe -at "scaleZ" -v 0 -t ($startFrame) ($baseGeoSet+"_move_" + $numbers[1]);
+                        setKeyframe -at "scaleZ" -v 1 -t $endFrame ($baseGeoSet+"_move_" + $numbers[1]);
+                        $range =  $endFrame - $startFrame;
+                        $value = ($value * $strong);
+                        for ($h = 0; $h<$freq; $h++){
+                            $newRange = $range /2;
+                            $newValue = $value /2;
+                            $newFrameTime = $startFrame+$newRange;
+                            int $checkMe = $h % 2;
+                                if ($checkMe == 1){
+                                setKeyframe -at "rotateX" -v ($newValue) -t $newFrameTime ($baseGeoSet+"_move_" + $numbers[1]);
+
+                                }
+                                else{
+                                setKeyframe -at "rotateX" -v (-1*$newValue)  -t $newFrameTime ($baseGeoSet+"_move_" + $numbers[1]);
+                                }
+                            $value = $newValue;
+                            $range =   $newRange;
+                            $startFrame =  $newFrameTime;
+                        }
+                    }
+               }
+          }
+        }
+
+        //added self back
+        int $addSizeRemoveFromMe = `size($removeFromMe)`;
+        appendStringArray($List, $removeFromMe, $addSizeRemoveFromMe);
+        int $addSizeCurrent = `size($currentSel)`;
+        appendStringArray($List, $currentSel, $addSizeCurrent);
+        $List = stringArrayRemoveDuplicates($List);
+        $otherFace=`stringArrayRemove {""," ",","} $List`;
+        $currentSel = $otherFace;
+        $usedface = `size$currentSel`;
+    }
+    //retime animation
+    select -r $startMeFace;
+    string $startGeo[];
+    clear  $startGeo;
+    for ($z=0;$z<`size$startMeFace`;$z++){
+        string $numberS[];
+        tokenize($startMeFace[$z] , "[]", $numberS );
+        $startGeo[size($startGeo)] = ($baseGeoSet+"_move_" + $numberS[1]);
+       }
+    //move keyframe so it start from frame 1
+    select -r $startGeo;
+    select -hi;
+    selectKey -an objects;
+    float $findKey[]=`keyframe -at tx  -sl -q -tc`;
+    $list = `sort $findKey`;
+    float $move;
+    $move= (1-$list[0]);
+    keyframe -e -iub true -r -o over -tc $move;
+    // offset sub tree 
+    if ($offsetFrameMore > 0){
+        for ($y=0;$y<`size$startGeo`;$y++){
+            select -r $startGeo[$y];
+            select -hi;
+            string $listAAA[]=`ls -sl -fl -type "transform"`;
+                for ($p=0;$p<`size$listAAA`;$p++){
+                keyframe -edit -relative -timeChange ($p*$offsetFrameMore) $listAAA[$p];
+                }
+            select -r $startGeo[$y];
+            select -hi;
+            selectKey -an objects;
+            float $move;
+            float $findKey[]=`keyframe -at tx  -sl -q -tc`;
+            $list = `sort $findKey`;
+            $move= (1 - $list[0]);
+            keyframe -e -iub true -r -o over -tc $move;
+            }
+    }
+    // random sub tree 
+    if ( $offsetsubTreeMore > 0){
+        select -r $startGeo;
+        select -hi;
+        string $subTreeList[]=`ls -sl -fl`;
+        for ($j=0;$j<`size$subTreeList`;$j++){
+            int $randomNumber = rand((-1*$offsetsubTreeMore), $offsetsubTreeMore);
+            int $hi = rand(0,2);
+            select $subTreeList[$j];
+            if ($hi == 1){
+                select -hi;
+                }
+            keyframe -edit -relative -timeChange ($randomNumber*20);
+            }
+        }
+    //retime to range
+    select -r $startGeo;
+    select -hi;
+    selectKey -an objects;
+    float $findKey[]=`keyframe -at tx  -sl -q -tc`;
+    $list = `sort $findKey`;
+    float $keyRange = $list[`size($list)`-1]-$list[0];
+    $frameLength = $frameRange;
+    float $rangeScaleFactor = $frameLength / $keyRange * 0.998;
+    scaleKey -iub false -ts  $rangeScaleFactor -tp $list[0];
+    //check flipAction
+    if ($flipAction == 1){
+       scaleKey -scaleSpecifiedKeys 0 -timeScale -1 -timePivot 0 -floatScale -1 -floatPivot 0 -valueScale 1 -valuePivot 0 ;
+    }
+    selectKey -an objects;
+    float $move;
+    float $findKey[]=`keyframe -at tx  -sl -q -tc`;
+    $list = `sort $findKey`;
+    $move= (1-$list[0]);
+    keyframe -e -iub true -r -o over -tc $move;
+    //clean up name
+    select -r $startGeo;
+    group;
+    rename ("unfold_" + $baseGeoSet+"_Grp");
+    puDataRecord("unfold_" + $baseGeoSet+"_Grp");
+    select -cl;
+    playbackOptions -min 1 -max $frameRange -ast 1 -aet $frameRange;
+    jwDeletePreSLAimConstraintSet;
+    undoInfo -swf 1;
+    }
+
+
+
+
+
+global proc puDataRecord(string $meshName){
+    if (`attributeExists "startFace" $meshName` == 0) {
+            addAttr -ln "startFace"  -dt "string"   $meshName;
+            setAttr -e -keyable true ( $meshName + ".startFace");
+            }
+    string $loadFaces = `textField -q -text unfoldSelection`;
+    setAttr -type "string" ($meshName + ".startFace") $loadFaces;
+    
+    string $extraList[] = {"createTime","puAction","puDirection"};
+    for ($e in $extraList){
+        if (`attributeExists $e $meshName` == 0) {
+            addAttr -ln $e -at long  -dv 0  $meshName;
+            setAttr -e -keyable true ( $meshName + "." + $e);
+            }
+        }
+    int $getData = `radioButtonGrp -q -sl   flipAction`;
+    setAttr ( $meshName + ". puAction") $getData ;
+    int $getData = `radioButtonGrp -q -sl   flipDirection`;
+    setAttr (  $meshName + ". puDirection") $getData ;
+        
+    string $dataList[] = {"jwFrameRange","jwUnfoldRandomRange","jwFlipSSpeed","jwSmoothness","jwRandomSpeed","jwRandomUnfold","jwOffsetSubtree","jwOrganic","jwUnFoldScale","jwFrequency","jwStrength"};
+    
+    for ($d in $dataList){
+        $attrName = `substitute "jw" $d "pu"`;
+        if (`attributeExists $attrName  $meshName` == 0) {
+            addAttr -ln $attrName  -at long  -dv 0  $meshName;
+            setAttr -e -keyable true ( $meshName + "." + $attrName);
+            }
+        }
+    
+    for ($d in $dataList){
+        $sliderName = `substitute "jw" $d "pu"`;
+        int $getData = `intSliderGrp -q  -v $d`;
+        setAttr ( $meshName + "." + $sliderName) $getData ;
+    }
+    }
+
+global proc puDataTransfer(string $meshName){
+    string $dataList[] = {"puFrameRange","puUnfoldRandomRange","puAction","puDirection","puFlipSSpeed","puSmoothness","puRandomSpeed","puRandomUnfold","puOrganic","puOffsetSubtree","puUnFoldScale","puFrequency","puStrength"};
+    string $targetList[] = `ls -tr ($meshName+"Bake*")`;
+    for ($r in $targetList){
+        $targetName = $r;
+        for ($d in $dataList){
+            if (`attributeExists $d  $targetName` == 0) {
+                addAttr -ln $d  -at long  -dv 0  $targetName;
+                setAttr -e -keyable true ( $targetName + "." + $d);
+                int $getData = `getAttr ($meshName + "." + $d)`;
+                setAttr ( $targetName + "." + $d) $getData ;
+                }
+            }
+        if (`attributeExists "startFace" $targetName` == 0) {
+            addAttr -ln "startFace"  -dt "string"   $targetName;
+            setAttr -e -keyable true ( $targetName + ".startFace");
+            string $loadFaces = `textField -q -text unfoldSelection`;
+            setAttr -type "string" ($targetName + ".startFace") $loadFaces;
+            }
+        }
+    }
+
+
+global proc jwLottoReset(){
+    intSliderGrp -e -v 1     jwUnfoldRandomRange;
+    radioButtonGrp -e -sl 1  flipAction;
+    radioButtonGrp -e -sl 1  flipDirection;
+    intSliderGrp -e  -v 1    jwFlipSSpeed;
+    intSliderGrp -e  -v 0    jwSmoothness;
+    intSliderGrp -e  -v 0    jwRandomSpeed;
+    intSliderGrp -e  -v 0    jwRandomUnfold;
+    intSliderGrp -e  -v 0    jwOffsetSubtree;
+    intSliderGrp -e  -v 0    jwOrganic;
+    intSliderGrp -e  -v 10    jwUnFoldScale;
+    intSliderGrp -e  -v 0    jwFrequency;
+    intSliderGrp -e  -v 0    jwStrength;
+}
+
+global proc jwLotto(){
+    int $randomNumber = 1;
+    $randomNumber = rand(1,4);
+    intSliderGrp -e -v $randomNumber     jwUnfoldRandomRange;
+    $randomNumber = rand(1,3);
+    radioButtonGrp -e -sl $randomNumber  flipAction;
+    $randomNumber = rand(1,5);
+    radioButtonGrp -e -sl $randomNumber  flipDirection;
+    $randomNumber = rand(1,101);
+    intSliderGrp -e  -v $randomNumber    jwFlipSSpeed;
+    $randomNumber = rand(1,101);
+    intSliderGrp -e  -v $randomNumber    jwSmoothness;
+    $randomNumber = rand(1,101);
+    intSliderGrp -e  -v $randomNumber    jwRandomSpeed;
+    $randomNumber = rand(1,101);
+    intSliderGrp -e  -v $randomNumber    jwRandomUnfold;
+    $randomNumber = rand(1,101);
+    intSliderGrp -e  -v $randomNumber    jwOffsetSubtree;
+    $randomNumber = rand(1,10);
+    intSliderGrp -e  -v $randomNumber    jwOrganic;
+    $randomNumber = rand(0,2);
+    if ($randomNumber > 1){
+        $randomNumber = rand(1,101);
+        intSliderGrp -e  -v $randomNumber    jwUnFoldScale;
+    }
+    $randomNumber = rand(1,5);
+    intSliderGrp -e  -v $randomNumber    jwFrequency;
+    $randomNumber = rand(1,5);
+    intSliderGrp -e  -v $randomNumber    jwStrength;
+}
+
+global proc polyUnfoldFX() {
+    if (`window -exists polyUnwrapFX_UI`){deleteUI -window polyUnwrapFX_UI; }
+    if ((`dockControl -ex -q "polyUnfoldFX"`) == true) deleteUI -control "polyUnfoldFX";
+    $polyUnwrapFX_UI = `window -title ("polyUnfoldFX v0.997")  -rtf true -w 320 -h 400 polyUnwrapFX_UI`;
+    columnLayout -adj 1;
+    frameLayout -bgc 0.215 0.15 0.045 -label "polyUnfold FX v1.0 Lite"   -bv 0 -w 310 -mw 3 -mh 5;
+    intSliderGrp -cw3 80 50 0 -label "Frame Range "   -v 500 -f 1 -min 1  -max 1000 -fmx 5000  jwFrameRange;
+    intSliderGrp -cw3 80 50 0 -label "Random Pick "   -v 1 -f 1 -min 1  -max 10 -fmx 100  jwUnfoldRandomRange;
+    columnLayout -adj 1;
+    rowColumnLayout -nc 4 -cw 1 80 -cw 2 160 -cw 3 5 -cw 4 60;
+    text -label "          Start At" ;
+    textField  -text ""  unfoldSelection;
+    text -l "";
+    button -bgc 0.5 0.6 0.5 -label "set" -ann "select faces or select mesh with auto random faces pickup" -h 23 -c "jwUnfoldList";
+    setParent..;
+    columnLayout -adj 1;
+    radioButtonGrp -numberOfRadioButtons 2 -label "   Action " -sl 2 -labelArray2 "Fold" "Unfold" -cw 1 80 -cw 2 50 flipAction;
+    radioButtonGrp -numberOfRadioButtons 4 -label "   Direction " -sl 1 -labelArray4 "CW" "RCW" "Inter" "Random"  -cw 1 80 -cw 2 50 -cw 3 50 -cw 4 50 flipDirection;
+    //0 = cw 1 = rcw 2 = inter 3 = random, inter mean cw -> rcw -> cw -> rcw
+    setParent..;
+    separator -height 20 -style "in";
+    rowColumnLayout -nc 6 -cw 1 30 -cw 2 100 -cw 3 5 -cw 4 100  -cw 5 5 -cw 6 100;
+    text -l "";
+    button  -label "Lotto"  -h 23 -c "jwLotto";
+    text -l "";
+    button  -label "Reset"  -h 23 -c "jwLottoReset";
+    setParent..;
+    text -l "";
+    text -l "---------  unfold motion ---------";
+    text -l "";
+    intSliderGrp -cw3 80 50 0 -label "Flip Speed"     -v 1 -f 1 -min 1  -max 100 -fmx 500  jwFlipSSpeed;
+    intSliderGrp -cw3 80 50 0 -label "Smoothness"     -v 0 -f 1 -min 0  -max 100 -fmx 500  jwSmoothness;
+    intSliderGrp -cw3 80 50 0 -label "Rand Speed"     -v 0 -f 1 -min 0  -max 100 -fmx 500  jwRandomSpeed;
+    intSliderGrp -cw3 80 50 0 -label "Rand Unfold"    -v 0 -f 1 -min 0  -max 100 -fmx 500  jwRandomUnfold;
+    intSliderGrp -cw3 80 50 0 -label "Scale"          -v 10 -f 1 -min 0  -max 100 -fmx 500  jwUnFoldScale;
+    intSliderGrp -cw3 80 50 0 -label "Offset SubTree"  -v 0 -f 1 -min 0  -max 100 -fmx 500  jwOffsetSubtree;// offset everything
+    intSliderGrp -cw3 80 50 0 -label "Organic"    -v 0 -f 1 -min 0  -max 100 -fmx 500  jwOrganic;// offset top sub group
+    text -l "";
+    text -l "--------   spring motion   --------";
+    text -l "";
+    intSliderGrp -cw3 80 50 0 -label "Frequency"     -v 0 -f 1 -min 0  -max 10 -fmx 50  jwFrequency;
+    intSliderGrp -cw3 80 50 0 -label "Strength"     -v 0 -f 1 -min 0  -max 10 -fmx 50  jwStrength;
+    text -l "";
+    setParent..;
+    rowColumnLayout -nc 4 -cw 1 30 -cw 2 150 -cw 3 5 -cw 4 150;
+    text -l "";
+    button -bgc 0.5 0.5 0.5  -label "Unfold / Update"  -h 23 -c "jwUnfoldSelect";
+    setParent..;
+    dockControl -area "left" -content $polyUnwrapFX_UI -w 360  -l "polyUnfoldFX" "polyUnfoldFX";
+}
+
+
+polyUnfoldFX;
